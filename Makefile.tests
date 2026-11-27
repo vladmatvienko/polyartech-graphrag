@@ -1,0 +1,66 @@
+# Запускать из llm-project-main: make -f Makefile.tests test-all
+# Все новые результаты проверок находятся в test-results/.
+
+UV ?= uv
+ARGS ?=
+# Поддерживает и исходное имя, и использованное пользователем for_test.py.
+GRAPH_MODULE ?= $(if $(wildcard src/assistant/graphrag/participant1.py),assistant.graphrag.participant1,assistant.graphrag.for_test)
+ENV_FLAGS := $(if $(wildcard .env),--env-file .env)
+MODEL_RUN := $(UV) run --frozen $(ENV_FLAGS) env ARTIFACTS_DIR=test-results/models
+TEST_PATHS := tests/contract/test_extraction_and_graph.py \
+	src/assistant/graphrag/tests tests/infra erp/tests
+
+PYTEST := $(UV) run --frozen pytest -q \
+	-o cache_dir=test-results/pytest-cache \
+	--basetemp=test-results/tmp \
+	--junitxml=test-results/tests.xml
+
+export PYTHONDONTWRITEBYTECODE := 1
+
+.DEFAULT_GOAL := test
+.PHONY: test test-extraction lint check graph eval-extraction baseline test-models test-all clean
+
+# 137 проверок участника 1 и используемой инфраструктуры.
+test:
+	@mkdir -p test-results
+	$(PYTEST) $(TEST_PATHS) $(ARGS)
+
+# Только 13 исходных контрактных тестов извлечения и графа.
+test-extraction:
+	@mkdir -p test-results
+	$(PYTEST) tests/contract/test_extraction_and_graph.py $(ARGS)
+
+lint:
+	$(UV) run --frozen ruff check --no-cache .
+
+check: test lint
+
+# Обработка всех 92 фрагментов с реальной моделью и сохранение графа.
+graph:
+	$(MODEL_RUN) python -u -c 'from $(GRAPH_MODULE) import main; main()'
+
+eval-extraction:
+	$(MODEL_RUN) python -u -m assistant eval-extraction
+
+baseline:
+	$(MODEL_RUN) python -u -m assistant eval --mode baseline
+
+# Последовательный полный прогон с моделями; Ollama должна быть запущена.
+test-models:
+	$(MAKE) -f Makefile.tests graph
+	$(MAKE) -f Makefile.tests eval-extraction
+	$(MAKE) -f Makefile.tests baseline
+
+test-all:
+	$(MAKE) -f Makefile.tests check
+	$(MAKE) -f Makefile.tests test-models
+
+# Удаляет test-results целиком: тесты, новый граф, оценки и их кэш.
+# Существующие artifacts/, artifacts_mac/, .env и .venv сохраняются
+# (кроме старых тестовых XML, перечисленных ниже).
+clean:
+	@test -f pyproject.toml && test -d src/assistant
+	rm -rf -- test-results .pytest_cache .ruff_cache __pycache__
+	find src tests erp -type d -name __pycache__ -prune -exec rm -rf {} +
+	rm -f -- tests.xml artifacts/tests.xml artifacts_mac/tests.xml
+	@echo "Временные файлы тестов удалены."
