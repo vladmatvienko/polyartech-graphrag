@@ -67,7 +67,8 @@ TOOL_SCHEMAS: list[dict] = [
     _tool_schema("get_price", "Получить цену детали в рублях и признак снятия с производства из ERP."),
     _tool_schema(
         "create_service_order",
-        "Создать заказ детали в ERP. Вызывать только после подтверждения пользователя и уточнения количества.",
+        "Подготовить заказ детали в ERP по явному запросу и с указанным количеством. "
+        "Без подтверждения агент вернёт предложение, заказ в ERP не создаётся.",
     ),
 ]
 
@@ -86,7 +87,7 @@ def _validated_tool(name: str, function: Callable[..., dict]) -> Callable[..., d
         try:
             return function(**arguments.model_dump())
         except ErpNotFound as exc:
-            return {"error": f"Данных в ERP не найдено: {exc}"}
+            return {"error": f"Данных в ERP не найдено: {exc}", "not_found": True}
         except ErpRejected as exc:
             return {"error": f"ERP отклонила запрос: {exc}"}
 

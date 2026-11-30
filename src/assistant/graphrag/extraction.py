@@ -1,12 +1,13 @@
 """Извлечение сущностей и связей из чанка. Требование FR-1."""
 
 import json
+import re
 from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from assistant.infra.config import vocabulary
-from assistant.infra.grounding import CODE_TYPES, canonical_name, find_codes, find_names
+from assistant.infra.grounding import CODE_TYPES, canonical_name, code_type, find_codes, find_names, normalize_code
 from assistant.infra.llm import LLMClient
 from assistant.infra.schemas import (
     ENTITY_TYPES,
@@ -74,6 +75,32 @@ class ExtractionDiagnostics:
     dropped_relations: int = 0
     corrected_relations: int = 0
     errors: list[str] = field(default_factory=list)
+
+
+_PART_ROW = re.compile(r"^-\s+.+?\s+[–—-]\s+деталь\s+([^,]+),\s*поставщик\b", re.IGNORECASE)
+_PROCEDURE_RULE = re.compile(r"^Регламент (SP-\d{3}) применяется при ошибке (E-\d{2})\.", re.MULTILINE)
+_SUPPLIER_RULE = re.compile(r"^Поставщик детали (P-\d{4}[A-Z]?)\s+[–—-]\s+«([^»]+)»\.", re.MULTILINE)
+
+
+def _manual_parts(text: str) -> list[Relation]:
+    title, _, body = text.partition("\n")
+    if not title.startswith("# Руководство по эксплуатации:"):
+        return []
+    models = [code for code in find_codes(title) if code_type(code) == "Model"]
+    if len(models) != 1:
+        return []
+    model = Entity("Model", models[0])
+    in_parts_section = False
+    relations = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if line.startswith("## "):
+            in_parts_section = line[3:].strip().casefold() == "состав узлов"
+        if in_parts_section and (match := _PART_ROW.match(line)):
+            part = normalize_code(match[1])
+            if part and code_type(part) == "Part":
+                relations.append(Relation(model, "HAS_PART", Entity("Part", part)))
+    return relations
 
 
 def _system_prompt(names: dict[str, list[str]]) -> str:
@@ -156,6 +183,21 @@ def _ground_payload(
         if not relation.matches_schema():
             diagnostics.dropped_relations += 1
             continue
+        entities[subject.node_id] = subject
+        entities[target.node_id] = target
+        relations[(subject.node_id, relation.type, target.node_id)] = relation
+
+    explicit = _manual_parts(chunk.text)
+    for procedure, error in _PROCEDURE_RULE.findall(chunk.text):
+        explicit.append(Relation(Entity("ErrorCode", error), "FIXED_BY", Entity("Procedure", procedure)))
+    replacement_targets = {relation.object.name for relation in relations.values() if relation.type == "REPLACED_BY"}
+    for part, name in _SUPPLIER_RULE.findall(chunk.text):
+        supplier = grounded("Supplier", name)
+        if part in replacement_targets and supplier:
+            explicit.append(Relation(Entity("Part", part), "SUPPLIED_BY", supplier))
+
+    for relation in explicit:
+        subject, target = relation.subject, relation.object
         entities[subject.node_id] = subject
         entities[target.node_id] = target
         relations[(subject.node_id, relation.type, target.node_id)] = relation

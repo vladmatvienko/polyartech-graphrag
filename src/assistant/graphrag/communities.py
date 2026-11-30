@@ -63,4 +63,6 @@ def summarize_community(community: Community, graph: nx.DiGraph, llm: LLMClient)
             {"role": "user", "content": context},
         ]
     )
+    if not edges:
+        return "Сущности: " + ", ".join(nodes) + ". Подтверждённых связей нет."
     return " ".join(response.content.split()[:word_limit])
